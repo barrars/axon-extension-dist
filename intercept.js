@@ -151,8 +151,46 @@
 
   function buildPageUrl (baseUrlObj, offset) {
     const u = new URL(baseUrlObj.href)
+    // cursor and offset are mutually exclusive on Evidence API v2; strip any
+    // cursor carried over from cursor=* searches before setting offset.
+    u.searchParams.delete('cursor')
     u.searchParams.set('offset', String(offset))
     return u.href
+  }
+
+  function buildCursorPageUrl (baseUrlObj, cursor) {
+    const u = new URL(baseUrlObj.href)
+    u.searchParams.delete('offset')
+    u.searchParams.set('cursor', String(cursor))
+    return u.href
+  }
+
+  function extractNextCursor (pageData, currentCursor) {
+    if (!pageData || typeof pageData !== 'object') return null
+    const meta = pageData.meta || {}
+    const pag = meta.pagination || {}
+    if (pag.hasMore === false) return null
+
+    const direct = meta.nextCursor || meta.next_cursor || meta.nextCursorMark ||
+      pag.nextCursor || pag.next_cursor
+    if (typeof direct === 'string' && direct && direct !== '*' && direct !== currentCursor) {
+      return direct
+    }
+
+    const links = pageData.links
+    if (links && typeof links.next === 'string' && links.next) {
+      try {
+        const nextUrl = new URL(links.next, 'https://example.invalid')
+        const c = nextUrl.searchParams.get('cursor')
+        if (c && c !== '*' && c !== currentCursor) return c
+      } catch (e) {}
+    }
+
+    if (typeof meta.cursor === 'string' && meta.cursor && meta.cursor !== '*' && meta.cursor !== currentCursor) {
+      return meta.cursor
+    }
+
+    return null
   }
 
   function extractHeaders (initHeaders) {
@@ -498,17 +536,189 @@
       })
   }
 
-  function runPagination (baseUrlObj, firstPageData, totalPages, limit, skipOffset) {
+  function emitExtractedExtras (ext) {
+    let hasFiles = false
+    if (Object.keys(ext.evidenceFiles).length > 0) {
+      hasFiles = true
+      Object.keys(ext.evidenceFiles).forEach(function (k) { fetchedFileIds.add(k) })
+      Object.assign(savedFileMap, ext.evidenceFiles)
+      emit('file-data', { evidenceFiles: ext.evidenceFiles, partnerId: partnerIdCompact })
+    }
+    if (Object.keys(ext.evidenceUsers).length > 0) {
+      emit('user-data', { evidenceUsers: ext.evidenceUsers })
+    }
+    return hasFiles
+  }
+
+  function finishActivePagination () {
+    if (!activeSession) return
+    const deduped = deduplicate(activeSession.data)
+    activeSession.data = deduped
+    activeSession.collected = deduped.length
+
+    savedEvidenceItems = deduped.slice()
+
+    emit('pagination-complete', {
+      collected: activeSession.collected,
+      totalCount: activeSession.totalCount,
+      data: deduped,
+      baseUrl: activeSession.url,
+      hasFiles: Boolean(activeSession.hasFiles)
+    })
+
+    activeSession = null
+  }
+
+  function pumpActivePagination () {
+    if (!activeSession) return
+    const session = activeSession
+
+    function fetchNext () {
+      if (activeSession !== session) return
+      if (session.paused) {
+        emit('pagination-paused', {
+          collected: session.collected,
+          currentOffset: session.nextOffset,
+          currentCursor: session.nextCursor
+        })
+        return
+      }
+
+      let pageUrl
+      let pageNum
+      let activeCursor = null
+      if (session.mode === 'cursor') {
+        if (!session.nextCursor) {
+          finishActivePagination()
+          return
+        }
+        activeCursor = session.nextCursor
+        pageNum = session.pageNum + 1
+        pageUrl = buildCursorPageUrl(session.baseUrlObj, activeCursor)
+      } else {
+        if (session.nextOffset > session.endOffset) {
+          finishActivePagination()
+          return
+        }
+        pageNum = Math.floor(session.nextOffset / session.limit) + 1
+        pageUrl = buildPageUrl(session.baseUrlObj, session.nextOffset)
+      }
+
+      emit('pagination-progress', {
+        page: pageNum,
+        totalPages: Math.max(session.totalPages, pageNum),
+        collected: session.collected,
+        totalCount: session.totalCount
+      })
+
+      tryPage(pageUrl, pageNum, activeCursor, 0)
+    }
+
+    function tryPage (pageUrl, pageNum, activeCursor, attempt) {
+      fetchJson(pageUrl, capturedHeaders || {})
+        .then(function (pageData) {
+          if (activeSession !== session) return
+          if (!pageData || !pageData.data || !Array.isArray(pageData.data)) {
+            throw new Error('Invalid response structure')
+          }
+
+          const pageExt = extractFilesFromPage(pageData)
+          if (emitExtractedExtras(pageExt)) {
+            session.hasFiles = true
+          }
+          enrichItemsWithUsers(pageData.data, pageExt.usersById)
+
+          session.data = session.data.concat(pageData.data)
+          session.collected = session.data.length
+          session.pageNum = pageNum
+
+          emit('page-data', {
+            page: pageNum,
+            totalPages: Math.max(session.totalPages, pageNum),
+            newCount: pageData.data.length,
+            collected: session.collected,
+            totalCount: session.totalCount,
+            data: pageData.data
+          })
+
+          let hasMore = false
+          if (session.mode === 'cursor') {
+            session.currentCursor = activeCursor
+            const next = pageData.data.length > 0 ? extractNextCursor(pageData, activeCursor) : null
+            if (next && !session.seenCursors.has(next)) {
+              session.seenCursors.add(next)
+              session.nextCursor = next
+              hasMore = true
+            } else {
+              session.nextCursor = null
+              hasMore = false
+            }
+          } else {
+            session.nextOffset += session.limit
+            hasMore = session.nextOffset <= session.endOffset
+          }
+
+          if (hasMore) {
+            if (session.paused) {
+              emit('pagination-paused', {
+                collected: session.collected,
+                currentOffset: session.nextOffset,
+                currentCursor: session.nextCursor
+              })
+            } else {
+              setTimeout(fetchNext, BATCH_DELAY_MS)
+            }
+          } else if (!session.paused) {
+            finishActivePagination()
+          }
+        })
+        .catch(function (err) {
+          if (activeSession !== session) return
+          console.warn('[AxonExt] Page fetch attempt', attempt + 1, 'failed:', err.message)
+          if (attempt < 2) {
+            setTimeout(function () { tryPage(pageUrl, pageNum, activeCursor, attempt + 1) }, 1000 * (attempt + 1))
+          } else {
+            emit('pagination-error', {
+              page: pageNum,
+              error: err.message,
+              collected: session.collected
+            })
+            emit('pagination-stopped', {
+              collected: session.collected,
+              totalCount: session.totalCount,
+              message: 'Failed to fetch page ' + pageNum + ' after 3 attempts'
+            })
+          }
+        })
+    }
+
+    fetchNext()
+  }
+
+  function runPagination (baseUrlObj, firstPageData, totalPages, limit, skipOffset, cursorInfo) {
     const endOffset = (totalPages - 1) * limit
+    const useCursor = Boolean(cursorInfo && cursorInfo.nextCursor)
+    const startAt = (typeof skipOffset === 'number' && skipOffset > 0) ? skipOffset : limit
 
     activeSession = {
       url: baseUrlObj.href,
+      baseUrlObj,
       totalCount: firstPageData.meta.count,
       limit,
       totalPages,
       collected: firstPageData.data.length,
       data: firstPageData.data.slice(),
-      paused: false
+      paused: false,
+      mode: useCursor ? 'cursor' : 'offset',
+      nextCursor: useCursor ? cursorInfo.nextCursor : null,
+      currentCursor: useCursor ? cursorInfo.initialCursor : null,
+      seenCursors: useCursor
+        ? new Set([cursorInfo.initialCursor, cursorInfo.nextCursor].filter(Boolean))
+        : null,
+      nextOffset: startAt,
+      endOffset,
+      pageNum: 1,
+      hasFiles: false
     }
 
     emit('pagination-started', {
@@ -531,121 +741,17 @@
       data: firstPageData.data
     })
 
-    if (Object.keys(seedExt.evidenceFiles).length > 0) {
-      Object.keys(seedExt.evidenceFiles).forEach(function (k) { fetchedFileIds.add(k) })
-      Object.assign(savedFileMap, seedExt.evidenceFiles)
-      emit('file-data', { evidenceFiles: seedExt.evidenceFiles, partnerId: partnerIdCompact })
-    }
-    if (Object.keys(seedExt.evidenceUsers).length > 0) {
-      emit('user-data', { evidenceUsers: seedExt.evidenceUsers })
-    }
-
-    const totalPagesHaveFiles = Object.keys(seedExt.evidenceFiles).length > 0
-
-    function fetchNext (offset) {
-      if (activeSession && activeSession.paused) {
-        emit('pagination-paused', {
-          collected: activeSession.collected,
-          currentOffset: offset
-        })
-        return
-      }
-      if (!activeSession) return
-
-      const pageNum = Math.floor(offset / limit) + 1
-      emit('pagination-progress', {
-        page: pageNum,
-        totalPages,
-        collected: activeSession.collected,
-        totalCount: activeSession.totalCount
-      })
-
-      tryPage(offset, pageNum, 0)
-    }
-
-    function tryPage (offset, pageNum, attempt) {
-      const pageUrl = buildPageUrl(baseUrlObj, offset)
-      fetchJson(pageUrl, capturedHeaders || {})
-        .then(function (pageData) {
-          if (!pageData || !pageData.data || !Array.isArray(pageData.data)) {
-            throw new Error('Invalid response structure')
-          }
-
-          const pageExt = extractFilesFromPage(pageData)
-          if (Object.keys(pageExt.evidenceFiles).length > 0) {
-            Object.keys(pageExt.evidenceFiles).forEach(function (k) { fetchedFileIds.add(k) })
-            Object.assign(savedFileMap, pageExt.evidenceFiles)
-            emit('file-data', { evidenceFiles: pageExt.evidenceFiles, partnerId: partnerIdCompact })
-          }
-          if (Object.keys(pageExt.evidenceUsers).length > 0) {
-            emit('user-data', { evidenceUsers: pageExt.evidenceUsers })
-          }
-          enrichItemsWithUsers(pageData.data, pageExt.usersById)
-
-          activeSession.data = activeSession.data.concat(pageData.data)
-          activeSession.collected = activeSession.data.length
-
-          emit('page-data', {
-            page: pageNum,
-            totalPages,
-            newCount: pageData.data.length,
-            collected: activeSession.collected,
-            totalCount: activeSession.totalCount,
-            data: pageData.data
-          })
-
-          offset += limit
-          if (offset <= endOffset && activeSession && !activeSession.paused) {
-            setTimeout(function () { fetchNext(offset) }, BATCH_DELAY_MS)
-          } else if (activeSession && !activeSession.paused) {
-            finishPagination()
-          }
-        })
-        .catch(function (err) {
-          console.warn('[AxonExt] Page fetch attempt', attempt + 1, 'failed:', err.message)
-          if (attempt < 2) {
-            setTimeout(function () { tryPage(offset, pageNum, attempt + 1) }, 1000 * (attempt + 1))
-          } else {
-            emit('pagination-error', {
-              page: pageNum,
-              error: err.message,
-              collected: activeSession.collected
-            })
-            emit('pagination-stopped', {
-              collected: activeSession.collected,
-              totalCount: activeSession.totalCount,
-              message: 'Failed to fetch page ' + pageNum + ' after 3 attempts'
-            })
-          }
-        })
-    }
-
-    function finishPagination () {
-      const deduped = deduplicate(activeSession.data)
-      activeSession.data = deduped
-      activeSession.collected = deduped.length
-
-      savedEvidenceItems = deduped.slice()
-
-      emit('pagination-complete', {
-        collected: activeSession.collected,
-        totalCount: activeSession.totalCount,
-        data: deduped,
-        baseUrl: baseUrlObj.href,
-        hasFiles: totalPagesHaveFiles
-      })
-
-      activeSession = null
+    if (emitExtractedExtras(seedExt)) {
+      activeSession.hasFiles = true
     }
 
     if (totalPages <= 1) {
       console.log('[AxonExt] Single-page collection: finishing immediately without re-fetching')
-      finishPagination()
+      finishActivePagination()
       return
     }
 
-    const startAt = (typeof skipOffset === 'number' && skipOffset > 0) ? skipOffset : limit
-    fetchNext(startAt)
+    pumpActivePagination()
   }
 
   function deduplicate (items) {
@@ -733,9 +839,12 @@
     console.log('[AxonExt] count:', totalCount, 'limit:', limit, 'pages:', totalPages, 'offset:', pageOffset)
 
     if (!activeSession) {
-      let baseUrlObj
-      try { baseUrlObj = new URL(url) } catch (e) { baseUrlObj = new URL(url, window.location.origin) }
+      let rawUrlObj
+      try { rawUrlObj = new URL(url) } catch (e) { rawUrlObj = new URL(url, window.location.origin) }
+      const requestCursor = rawUrlObj.searchParams.get('cursor')
+      const baseUrlObj = new URL(rawUrlObj.href)
       baseUrlObj.searchParams.delete('offset')
+      baseUrlObj.searchParams.delete('cursor')
       baseUrlObj.searchParams.set('limit', String(limit))
       baseUrlObj.searchParams.set('include', 'files,uploadedBy,owner,caseAddedBy')
 
@@ -753,13 +862,16 @@
       if (pendingScan && pendingScan.url === baseUrlObj.href) {
         console.log('[AxonExt] Duplicate ready-to-scrape suppressed')
       } else {
+        const nextCursor = requestCursor ? extractNextCursor(data, requestCursor) : null
         pendingScan = {
           url: baseUrlObj.href,
           baseUrlObj,
           firstPageData: data,
           totalPages,
           limit,
-          pageOffset
+          pageOffset,
+          initialCursor: requestCursor,
+          nextCursor
         }
 
         console.log('[AxonExt] Ready to scrape', totalPages, 'pages. Awaiting user approval.')
@@ -920,71 +1032,12 @@
 
   function resumePagination () {
     if (!activeSession || !activeSession.paused) return
-    const offset = Math.floor(activeSession.collected / activeSession.limit) * activeSession.limit
-    const startOffset = Math.max(offset, activeSession.limit)
-    const endOffset = (activeSession.totalPages - 1) * activeSession.limit
-    const totalPages = activeSession.totalPages
-    const limit = activeSession.limit
-
+    if (activeSession.mode !== 'cursor') {
+      const offset = Math.floor(activeSession.collected / activeSession.limit) * activeSession.limit
+      activeSession.nextOffset = Math.max(offset, activeSession.limit)
+    }
     activeSession.paused = false
-
-    function fetchNext (offset) {
-      if (activeSession && activeSession.paused) return
-      if (!activeSession) return
-
-      const pageNum = Math.floor(offset / limit) + 1
-      emit('pagination-progress', {
-        page: pageNum,
-        totalPages,
-        collected: activeSession.collected,
-        totalCount: activeSession.totalCount
-      })
-
-      tryPage(offset, pageNum, 0)
-    }
-
-    function tryPage (offset, pageNum, attempt) {
-      const pageUrl = buildPageUrl(new URL(activeSession.url), offset)
-      fetchJson(pageUrl, capturedHeaders || {})
-        .then(function (pageData) {
-          if (!pageData || !pageData.data) throw new Error('Invalid response')
-          activeSession.data = activeSession.data.concat(pageData.data)
-          activeSession.collected = activeSession.data.length
-          emit('page-data', {
-            page: pageNum,
-            totalPages,
-            newCount: pageData.data.length,
-            collected: activeSession.collected,
-            totalCount: activeSession.totalCount,
-            data: pageData.data
-          })
-          offset += limit
-          if (offset <= endOffset && activeSession && !activeSession.paused) {
-            setTimeout(function () { fetchNext(offset) }, BATCH_DELAY_MS)
-          } else if (activeSession && !activeSession.paused) {
-            const deduped = deduplicate(activeSession.data)
-            activeSession.data = deduped
-            activeSession.collected = deduped.length
-            savedEvidenceItems = deduped.slice()
-            emit('pagination-complete', {
-              collected: activeSession.collected,
-              totalCount: activeSession.totalCount,
-              data: deduped,
-              baseUrl: activeSession.url,
-              hasFiles: false
-            })
-            activeSession = null
-          }
-        })
-        .catch(function (err) {
-          console.warn('[AxonExt] Resume fetch attempt', attempt + 1, 'failed:', err.message)
-          if (attempt < 2) {
-            setTimeout(function () { tryPage(offset, pageNum, attempt + 1) }, 1000 * (attempt + 1))
-          }
-        })
-    }
-
-    fetchNext(startOffset)
+    pumpActivePagination()
   }
 
   const CONCURRENT_FETCHES = 3
@@ -1453,7 +1506,10 @@
           console.log('[AxonExt] User approved scrape, starting pagination')
           const ps = pendingScan
           pendingScan = null
-          runPagination(ps.baseUrlObj, ps.firstPageData, ps.totalPages, ps.limit, ps.pageOffset)
+          runPagination(ps.baseUrlObj, ps.firstPageData, ps.totalPages, ps.limit, ps.pageOffset, {
+            initialCursor: ps.initialCursor,
+            nextCursor: ps.nextCursor
+          })
         }
         break
       case 'start-files-fetch':

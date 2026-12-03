@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Evidence.com Data Aggregator",
-  "version": "2026.11.20.5",
+  "version": "2026.12.2",
   "description": "Aggregate and enhance data from evidence.com and axon.com review pages",
   "permissions": [
     "storage",

@@ -1,6 +1,6 @@
 # Evidence.com Data Aggregator — installable build
 
-Current build: **v2026.11.20.5**
+Current build: **v2026.12.2**
 
 This repository contains the **built extension only** — nothing else, and no case
 data. It is what the installer downloads and what the extension checks for updates.
